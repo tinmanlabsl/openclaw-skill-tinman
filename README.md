@@ -13,7 +13,7 @@ python -I -S skills/tinman/tinman_runner.py --help
 python -I -S skills/tinman/tinman_runner.py oilcan --json
 ```
 
-The status command reports the configured bridge location. A policy check advises the host. The host decides whether to approve or execute a tool call. Synthetic sweep results describe the fixture alone. See [local evidence](#local-evidence-preview) for version selection and export paths.
+The read-only status command inspects up to 8 MiB of local events. It reports duplicate-free recent counts, malformed records and an incomplete final line. It shows the configured bridge location without opening a connection. A policy check advises the host. The host decides whether to approve or execute a tool call. Synthetic sweep results describe the fixture alone. See [local evidence](#local-evidence-preview) for version selection and export paths.
 
 Feedback/updates: [@cantshutup_](https://x.com/cantshutup_)
 

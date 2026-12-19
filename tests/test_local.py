@@ -75,3 +75,58 @@ def test_separate_feeds(tmp_path, monkeypatch):
         if wire == "2":
             assert row["finding_id"] == "f1"
     assert len(list(tmp_path.glob("*.jsonl"))) == 2
+
+
+def test_status_read_only(tmp_path):
+    source = tmp_path / "tinman-events.jsonl"
+
+    def status():
+        result = invoke(tmp_path, "oilcan", "--json")
+        assert result.returncode == 0
+        return json.loads(result.stdout)
+
+    assert status()["feed_state"] == "missing"
+    assert not source.exists()
+    source.touch()
+    assert status()["feed_state"] == "empty"
+    row = json.dumps(
+        dict(id="one", kind="finding", v=1, ts=datetime.now(timezone.utc).isoformat())
+    ).encode()
+    source.write_bytes(row + b"\n" + row + b"\n" + b"bad\n" + row[:8])
+    before = source.read_bytes()
+    response = status()
+    assert response["feed_state"] == "partial"
+    assert response["recent_events_24h"] == 1
+    assert response["invalid_lines"] == 1 and response["partial_line"]
+    assert source.read_bytes() == before
+    source.write_bytes(row + b"\n")
+    assert status()["feed_state"] == "readable"
+    source.unlink()
+    source.mkdir()
+    assert status()["feed_state"] == "unavailable"
+
+
+def test_recover_writer(tmp_path):
+    command = [
+        sys.executable,
+        "-I",
+        "-S",
+        "-c",
+        'import runpy,sys; m=runpy.run_path(sys.argv[1]); m["emit_event"]("finding",severity="S1")',
+        script,
+    ]
+    path = tmp_path / "events.jsonl"
+    env = dict(
+        os.environ,
+        HOME=str(tmp_path),
+        OPENCLAW_WORKSPACE=str(tmp_path),
+        OILCAN_EVENTS_PATH=str(path),
+        TINMAN_EVENT_VERSION="1",
+    )
+    path.mkdir()
+    failure = subprocess.run(command, capture_output=True, env=env, check=True)
+    assert b"1 dropped" in failure.stderr
+    path.rmdir()
+    for _ in range(2):
+        subprocess.run(command, env=env, check=True)
+    assert len({json.loads(row)["id"] for row in path.read_text().splitlines()}) == 2

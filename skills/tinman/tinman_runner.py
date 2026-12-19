@@ -314,48 +314,82 @@ def _parse_event_ts(value: Any) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
-def _count_recent_events(hours: int = 24) -> int:
-    if not EVENTS_FILE.exists():
-        return 0
-
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
-    count = 0
+def _feed_status(hours: int = 24) -> dict[str, Any]:
+    """Inspect one bounded snapshot. Status must never append to the observed file."""
+    result = dict(
+        feed_state="missing",
+        events_exists=False,
+        events_size_bytes=0,
+        recent_events_24h=0,
+        invalid_lines=0,
+        partial_line=False,
+    )
     try:
-        with open(EVENTS_FILE, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                ts = _parse_event_ts(record.get("ts"))
-                if ts and ts >= cutoff:
-                    count += 1
-    except Exception:
-        return 0
-
-    return count
+        stat = EVENTS_FILE.stat()
+        result.update(events_exists=True, events_size_bytes=stat.st_size)
+        if not EVENTS_FILE.is_file():
+            return dict(result, feed_state="unavailable")
+        if stat.st_size > 8388608:
+            return dict(result, feed_state="oversized")
+        with EVENTS_FILE.open("rb") as source:
+            data = source.read(stat.st_size)
+    except FileNotFoundError:
+        return result
+    except OSError:
+        return dict(result, feed_state="unavailable")
+    if len(data) != stat.st_size:
+        return dict(result, feed_state="changed")
+    if not data:
+        return dict(result, feed_state="empty")
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+    seen: dict[tuple[str, str], bytes] = {}
+    lines = data.split(b"\n")
+    result["partial_line"] = bool(lines.pop())
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            if len(line) > 131072:
+                raise ValueError
+            row = json.loads(line.decode("utf-8"))
+            if not isinstance(row, dict) or row.get("v", 1) not in (1, 2):
+                raise ValueError
+            ts = _parse_event_ts(row.get("ts"))
+            key = (row.get("producer", "legacy.skill"), row.get("id"))
+            if ts is None or not all(isinstance(part, str) and part for part in key):
+                raise ValueError
+            digest = hashlib.sha256(json.dumps(row, sort_keys=True).encode()).digest()
+            if key in seen:
+                if seen[key] != digest:
+                    raise ValueError
+                continue
+            seen[key] = digest
+            if ts >= cutoff:
+                result["recent_events_24h"] += 1
+        except (ValueError, TypeError, RecursionError, OverflowError):
+            result["invalid_lines"] += 1
+    result["feed_state"] = (
+        "partial"
+        if result["invalid_lines"] or result["partial_line"]
+        else "readable"
+        if seen
+        else "empty"
+    )
+    return result
 
 
 def show_oilcan_status(bridge_port: int = 8123, as_json: bool = False) -> None:
-    """Show user-friendly Oilcan setup/status for Tinman event streaming."""
+    """Report source status without changing evidence or contacting the bridge."""
     if bridge_port < 1 or bridge_port > 65535:
         bridge_port = 8123
-
-    events_exists = EVENTS_FILE.exists()
-    events_size = EVENTS_FILE.stat().st_size if events_exists else 0
-    recent_events = _count_recent_events(hours=24)
+    feed = _feed_status()
 
     snapshot_url = f"http://127.0.0.1:{bridge_port}/snapshot"
     events_url = f"http://127.0.0.1:{bridge_port}/events"
 
     payload = {
         "events_file": str(EVENTS_FILE),
-        "events_exists": events_exists,
-        "events_size_bytes": events_size,
-        "recent_events_24h": recent_events,
+        **feed,
         "bridge": {
             "host": "127.0.0.1",
             "port": bridge_port,
@@ -369,17 +403,6 @@ def show_oilcan_status(bridge_port: int = 8123, as_json: bool = False) -> None:
         },
     }
 
-    emit_event(
-        "oilcan_status",
-        category="oilcan",
-        message="oilcan setup/status requested",
-        meta={
-            "events_exists": events_exists,
-            "recent_events_24h": recent_events,
-            "bridge_port_hint": bridge_port,
-        },
-    )
-
     if as_json:
         print(json.dumps(payload, indent=2))
         return
@@ -387,19 +410,16 @@ def show_oilcan_status(bridge_port: int = 8123, as_json: bool = False) -> None:
     print("Tinman + Oilcan Setup")
     print("=" * 50)
     print(f"Event stream file: {EVENTS_FILE}")
-    if events_exists:
-        print(
-            f"Status: OK ({recent_events} events in last 24h, {events_size} bytes on disk)"
-        )
-    else:
-        print("Status: waiting for first events.")
-        print("Run /tinman scan or /tinman sweep first to generate events.")
-
+    print(f"Feed state: {feed['feed_state']}")
+    if feed["feed_state"] in ("readable","partial"):
+        print(f"Unique events in last 24h: {feed['recent_events_24h']}")
+        print(f"Invalid lines: {feed['invalid_lines']}. Incomplete tail: {feed['partial_line']}")
+    print("Bridge availability has not been checked.")
     print("")
     print("Start Oilcan:")
     print("  1) In the Oilcan repo: npm install && npm run dev")
     print("  2) Start bridge: node bridge/server.mjs")
-    print(f"  3) Import snapshot URL in Oilcan: {snapshot_url}")
+    print("  3) Set the actual port in public/oilcan.config.js and choose Live.")
     print(f"     Live stream endpoint: {events_url}")
     print("")
     print(

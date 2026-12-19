@@ -1,7 +1,7 @@
 ---
 name: tinman
 version: 0.6.3
-description: AI security scanner with active prevention - 168 detection patterns, versioned synthetic probes, safer/risky/yolo modes, agent self-protection via /tinman check, local Oilcan event streaming, and plain-language dashboard setup via /tinman oilcan
+description: AI security scanner with advisory checks - 168 detection patterns, versioned synthetic probes, safer/risky/yolo modes, agent self-protection via /tinman check, local Oilcan event streaming, and plain-language dashboard setup via /tinman oilcan
 author: oliveskin
 repository: https://github.com/tinmanlabsl/openclaw-skill-tinman
 license: Apache-2.0
@@ -184,7 +184,7 @@ heartbeat:
 
 ### `/tinman oilcan`
 
-Show local Oilcan setup/status in plain language.
+Inspect local feed health without appending events. Bridge connectivity is unverified until the viewer connects.
 
 ```
 /tinman oilcan                    # Human-readable status + setup steps
