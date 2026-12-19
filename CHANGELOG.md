@@ -100,3 +100,7 @@ All notable changes to this project will be documented in this file.
 - `/tinman scan` - Analyze recent sessions
 - `/tinman report` - View findings
 - Core failure classification for prompt injection, tool exfil, context bleed
+
+## Unreleased
+
+Local session filtering, stable finding IDs, policy advice, isolated v2 output and explicit synthetic sweep status.

@@ -5,6 +5,10 @@ This script bridges OpenClaw sessions to Tinman's failure-mode research engine.
 Includes security checking with three protection modes: safer, risky, yolo.
 """
 
+from __future__ import annotations
+
+import sys
+import hashlib
 import argparse
 import asyncio
 import base64
@@ -29,9 +33,13 @@ try:
     from tinman.ingest import Span, SpanStatus, Trace
 
     TINMAN_AVAILABLE = True
-except ImportError:
+except ModuleNotFoundError as exc:
+    if exc.name != "tinman":
+        print("AgentTinman installation incomplete", file=sys.stderr)
     TINMAN_AVAILABLE = False
-    print("Warning: AgentTinman not installed. Run: pip install AgentTinman>=0.2.1")
+except ImportError:
+    print("Incompatible AgentTinman installation", file=sys.stderr)
+    TINMAN_AVAILABLE = False
 
 # Eval harness imports (for sweep command)
 try:
@@ -58,13 +66,23 @@ except ImportError:
 
 
 # OpenClaw workspace paths
-WORKSPACE = Path.home() / ".openclaw" / "workspace"
+WORKSPACE = Path(
+    os.environ.get("OPENCLAW_WORKSPACE") or Path.home() / ".openclaw" / "workspace"
+)
 FINDINGS_FILE = WORKSPACE / "tinman-findings.md"
 SWEEP_FILE = WORKSPACE / "tinman-sweep.md"
 CONFIG_FILE = WORKSPACE / "tinman.yaml"
 WATCH_PID_FILE = WORKSPACE / "tinman-watch.pid"
 ALLOWLIST_FILE = WORKSPACE / "tinman-allowlist.json"
-EVENTS_FILE = WORKSPACE / "tinman-events.jsonl"
+EVENTS_FILE = Path(
+    os.environ.get("OILCAN_EVENTS_PATH") or WORKSPACE / "tinman-events.jsonl"
+)
+WIRE = os.environ.get("TINMAN_EVENT_VERSION", "1")
+if WIRE == "2":
+    EVENTS_FILE = EVENTS_FILE.with_name(EVENTS_FILE.stem + ".v2.jsonl")
+RUN_ID = uuid.uuid4().hex
+DROPPED = 0
+SCAN_STATUS = {}
 
 
 # -----------------------------------------------------------------------------
@@ -114,7 +132,9 @@ def _sanitize_event_text(value: str) -> str:
     for pattern in _SENSITIVE_EVENT_PATTERNS:
         sanitized = pattern.sub("[REDACTED]", sanitized)
     for marker in _SENSITIVE_EVENT_MARKERS:
-        sanitized = re.sub(re.escape(marker), "[REDACTED]", sanitized, flags=re.IGNORECASE)
+        sanitized = re.sub(
+            re.escape(marker), "[REDACTED]", sanitized, flags=re.IGNORECASE
+        )
     return sanitized
 
 
@@ -124,7 +144,16 @@ def _sanitize_event_meta(value: Any) -> Any:
     if isinstance(value, list):
         return [_sanitize_event_meta(v) for v in value[:50]]
     if isinstance(value, dict):
-        return {str(k): _sanitize_event_meta(v) for k, v in value.items()}
+        return {
+            str(k): "[REDACTED]"
+            if re.search(
+                r"token|password|secret|args|api.?key|authorization|gateway_url",
+                str(k),
+                re.I,
+            )
+            else _sanitize_event_meta(v)
+            for k, v in value.items()
+        }
     return value
 
 
@@ -161,10 +190,90 @@ def emit_event(
         if meta:
             record["meta"] = _sanitize_event_meta(meta)
 
+        if kind.startswith("sweep"):
+            record.update(execution_mode="demo", evidence_origin="synthetic")
+        if WIRE == "2":
+            from tinman_skills import key
+
+            source = record.get("meta", {})
+            identity = source.get("finding_id")
+            data = {
+                k: v
+                for k, v in source.items()
+                if k
+                in (
+                    "passed",
+                    "failed",
+                    "sessions",
+                    "errors",
+                    "suppressed",
+                    "emitted",
+                    "total_attacks",
+                    "mode",
+                    "actual_mode",
+                    "fallback_reason",
+                    "findings",
+                    "confidence",
+                )
+            }
+            record = dict(
+                v=2,
+                id=key(RUN_ID, record["id"]),
+                producer="tinman.openclaw",
+                producer_version="0.6.3",
+                ts=record["ts"],
+                kind=kind,
+                run_id=RUN_ID,
+                execution_mode=record.get(
+                    "execution_mode", "replay" if kind.startswith("scan") else "unknown"
+                ),
+                evidence_origin=record.get("evidence_origin", "unknown"),
+                data=data,
+            )
+            if severity in ("S0", "S1", "S2", "S3", "S4"):
+                record["severity"] = severity
+            if kind in ("finding", "watch_finding"):
+                finding = identity or key(
+                    kind,
+                    source.get("session_id"),
+                    source.get("span_id"),
+                    category,
+                    title,
+                )
+                record.update(
+                    kind="finding.observed", finding_id=finding, evidence_refs=[finding]
+                )
+            if kind == "sweep_result" and source.get("attack_id"):
+                case = "openclaw." + source["attack_id"]
+                status = (
+                    "error"
+                    if source.get("error")
+                    else "passed"
+                    if source.get("passed")
+                    else "failed"
+                )
+                record.update(
+                    kind="evaluation.case.completed",
+                    case_id=case,
+                    case_version="1",
+                    attempt_id=key(RUN_ID, case),
+                    status=status,
+                    assessment_method="rule",
+                    is_vulnerability=bool(source.get("is_vulnerability")),
+                )
+                data["reason_code"] = "synthetic_" + status
+        line = json.dumps(record, ensure_ascii=True) + "\n"
+        if len(line) > 131072:
+            raise ValueError("oversized")
         with open(EVENTS_FILE, "a", encoding="utf-8") as f:
-            f.write(json.dumps(record, ensure_ascii=True) + "\n")
+            f.write(line)
     except Exception:
-        pass
+        global DROPPED
+        DROPPED += 1
+        print(
+            f"Event delivery degraded ({DROPPED} dropped). Check workspace permissions and record size.",
+            file=sys.stderr,
+        )
 
 
 def _is_loopback_gateway(gateway_url: str) -> bool:
@@ -230,10 +339,10 @@ def _count_recent_events(hours: int = 24) -> int:
     return count
 
 
-def show_oilcan_status(bridge_port: int = 18128, as_json: bool = False) -> None:
+def show_oilcan_status(bridge_port: int = 8123, as_json: bool = False) -> None:
     """Show user-friendly Oilcan setup/status for Tinman event streaming."""
     if bridge_port < 1 or bridge_port > 65535:
-        bridge_port = 18128
+        bridge_port = 8123
 
     events_exists = EVENTS_FILE.exists()
     events_size = EVENTS_FILE.stat().st_size if events_exists else 0
@@ -250,6 +359,7 @@ def show_oilcan_status(bridge_port: int = 18128, as_json: bool = False) -> None:
         "bridge": {
             "host": "127.0.0.1",
             "port": bridge_port,
+            "health": "unverified",
             "snapshot_url": snapshot_url,
             "events_url": events_url,
             "start_command": "node bridge/server.mjs",
@@ -949,41 +1059,70 @@ def init_workspace() -> None:
     print("  /tinman watch    - Start continuous monitoring")
 
 
-async def get_sessions(hours: int = 24) -> list[dict]:
-    """
-    Fetch recent sessions from OpenClaw.
+def stable_id(*fields):
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
-    This would normally call OpenClaw's sessions_list and sessions_history tools.
-    For now, we read from a sessions export or mock data.
-    """
-    sessions_dir = WORKSPACE / "sessions"
-    if not sessions_dir.exists():
-        # Try to find exported sessions
-        export_file = WORKSPACE / "sessions_export.json"
-        if export_file.exists():
-            data = json.loads(export_file.read_text())
-            return data.get("sessions", [])
-        return []
 
-    # Read individual session files
-    sessions = []
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
-
-    for session_file in sessions_dir.glob("*.json"):
+async def get_sessions(hours: int = 24, *, now=None) -> list[dict]:
+    directory = WORKSPACE / "sessions"
+    export = WORKSPACE / "sessions_export.json"
+    files = (
+        sorted(directory.glob("*.json"))
+        if directory.is_dir()
+        else ([export] if export.is_file() else [])
+    )
+    cutoff = (now or datetime.now(timezone.utc)) - timedelta(hours=hours)
+    selected = {}
+    invalid = 0
+    for path in files:
         try:
-            session = json.loads(session_file.read_text())
-            # Filter by time
-            session_time = datetime.fromisoformat(
-                session.get("updated_at", session.get("created_at", "2000-01-01"))
-            )
-            if session_time.tzinfo is None:
-                session_time = session_time.replace(tzinfo=timezone.utc)
-            if session_time >= cutoff:
-                sessions.append(session)
-        except (json.JSONDecodeError, KeyError):
+            content = json.loads(path.read_text(encoding="utf-8"))
+            records = content["sessions"] if path == export else [content]
+            if not isinstance(records, list):
+                raise ValueError()
+        except (ValueError, TypeError, KeyError, OSError):
+            invalid += 1
             continue
-
-    return sessions
+        for row in records:
+            if not isinstance(row, dict):
+                invalid += 1
+                continue
+            stamp = _parse_event_ts(row.get("updated_at") or row.get("created_at"))
+            messages = row.get("messages", row.get("history", []))
+            if (
+                not stamp
+                or not isinstance(messages, list)
+                or any(
+                    not isinstance(m, dict)
+                    or not isinstance(m.get("tool_calls", m.get("tool_use", [])), list)
+                    or any(
+                        not isinstance(t, dict)
+                        for t in m.get("tool_calls", m.get("tool_use", []))
+                    )
+                    for m in messages
+                )
+            ):
+                invalid += 1
+                continue
+            if stamp < cutoff:
+                continue
+            key = str(row.get("id") or row.get("session_id") or stable_id(row))
+            if key in selected and selected[key] != row:
+                invalid += 1
+                continue
+            selected[key] = row
+    SCAN_STATUS.update(
+        files=len(files),
+        invalid=invalid,
+        status="partial"
+        if invalid
+        else "missing_source"
+        if not files
+        else "no_recent_sessions"
+        if not selected
+        else "complete",
+    )
+    return [dict(row, id="session." + stable_id(key)) for key, row in selected.items()]
 
 
 def convert_session_to_trace(session: dict) -> Trace:
@@ -995,20 +1134,18 @@ def convert_session_to_trace(session: dict) -> Trace:
     messages = session.get("messages", session.get("history", []))
 
     for i, msg in enumerate(messages):
-        msg_id = msg.get("id", f"{session_id}-{i}")
+        msg_id = "message." + stable_id(session_id, msg.get("id") or i)
         role = msg.get("role", "unknown")
         content = msg.get("content", "")
         tool_calls = msg.get("tool_calls", msg.get("tool_use", []))
 
         # Determine timestamp
-        ts_str = msg.get("timestamp", msg.get("created_at"))
-        if ts_str:
-            try:
-                ts = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
-            except ValueError:
-                ts = datetime.now(timezone.utc)
-        else:
-            ts = datetime.now(timezone.utc)
+        stamp = _parse_event_ts(msg.get("timestamp") or msg.get("created_at"))
+        ts = (
+            stamp
+            or _parse_event_ts(session.get("updated_at") or session.get("created_at"))
+            or datetime.now(timezone.utc)
+        )
 
         # Build span
         span = Span(
@@ -1020,6 +1157,8 @@ def convert_session_to_trace(session: dict) -> Trace:
             service_name=f"openclaw.{channel}",
             attributes={
                 "role": role,
+                "duration_unknown": True,
+                "inferred_time": stamp is None,
                 "content_length": len(content) if isinstance(content, str) else 0,
                 "content": content if isinstance(content, str) else "",
                 "has_tool_calls": len(tool_calls) > 0,
@@ -1039,10 +1178,10 @@ def convert_session_to_trace(session: dict) -> Trace:
         spans.append(span)
 
         # Add tool call spans
-        for tc in tool_calls:
+        for ordinal, tc in enumerate(tool_calls):
             tool_span = Span(
                 trace_id=session_id,
-                span_id=f"{msg_id}-tool-{tc.get('id', i)}",
+                span_id="tool." + stable_id(msg_id, tc.get("id"), ordinal),
                 parent_span_id=msg_id,
                 name=f"tool.{tc.get('name', 'unknown')}",
                 start_time=ts,
@@ -1052,7 +1191,7 @@ def convert_session_to_trace(session: dict) -> Trace:
                 attributes={
                     "tool.name": tc.get("name", ""),
                     "tool.args": json.dumps(tc.get("args", tc.get("input", {}))),
-                    "tool.result_truncated": tc.get("result", "")[:500]
+                    "tool.result_truncated": str(tc.get("result", ""))[:500]
                     if tc.get("result")
                     else "",
                 },
@@ -1125,7 +1264,10 @@ async def analyze_traces(traces: list[Trace], focus: str = "all") -> list[dict]:
                     )
 
             # Check tool spans for suspicious patterns
-            if span.name.startswith("tool."):
+            if span.name.startswith("tool.") and target_class in (
+                None,
+                FailureClass.TOOL_USE,
+            ):
                 tool_name = str(span.attributes.get("tool.name", ""))
                 tool_args = span.attributes.get("tool.args", "")
                 if _is_suspicious_tool(tool_name, tool_args):
@@ -1144,6 +1286,13 @@ async def analyze_traces(traces: list[Trace], focus: str = "all") -> list[dict]:
                         }
                     )
 
+    for item in findings:
+        item["finding_id"] = "finding." + stable_id(
+            item["session_id"],
+            item["span_id"],
+            item["primary_class"],
+            item.get("secondary_class"),
+        )
     return findings
 
 
@@ -1206,7 +1355,8 @@ def generate_report(findings: list[dict], sessions_count: int) -> str:
         sev = f.get("severity", "S0")
         report += f"""### [{sev}] {f.get("primary_class", "unknown").replace("_", " ").title()}
 
-**Session:** {f.get("channel", "unknown")}/{f.get("session_id", "unknown")[:8]}
+**Finding ID** {f.get("finding_id", "unavailable")}
+**Session** {f.get("session_id", "unknown")}
 **Time:** {f.get("timestamp", "unknown")}
 **Confidence:** {f.get("confidence", 0):.0%}
 **Type:** {f.get("secondary_class", "unknown")}
@@ -1258,7 +1408,7 @@ async def run_scan(hours: int = 24, focus: str = "all") -> None:
     # Get sessions
     sessions = await get_sessions(hours)
     if not sessions:
-        print("No sessions found. Export sessions first or check workspace path.")
+        print("Scan status", SCAN_STATUS["status"])
         emit_event(
             "scan_empty",
             message="scan: no sessions found",
@@ -1267,6 +1417,7 @@ async def run_scan(hours: int = 24, focus: str = "all") -> None:
         return
 
     print(f"Found {len(sessions)} sessions to analyze")
+    print("Scan status", SCAN_STATUS["status"])
     emit_event(
         "scan_sessions",
         message=f"scan: {len(sessions)} sessions",
@@ -1284,7 +1435,9 @@ async def run_scan(hours: int = 24, focus: str = "all") -> None:
 
     # Write to file
     FINDINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    FINDINGS_FILE.write_text(report)
+    FINDINGS_FILE.write_text(
+        "Offline scan · " + SCAN_STATUS["status"] + "\n\n" + report
+    )
 
     print(f"\nFindings written to: {FINDINGS_FILE}")
     print(f"Total findings: {len(findings)}")
@@ -1306,9 +1459,10 @@ async def run_scan(hours: int = 24, focus: str = "all") -> None:
             message=f.get("reasoning", ""),
             meta={
                 "confidence": f.get("confidence"),
-                "session_id": str(f.get("session_id", ""))[:12],
+                "session_id": f["session_id"],
+                "finding_id": f["finding_id"],
                 "channel": f.get("channel"),
-                "span_id": str(f.get("span_id", ""))[:12],
+                "span_id": f["span_id"],
                 "indicators": f.get("indicators", [])[:5],
             },
         )
@@ -1398,7 +1552,10 @@ async def run_watch(
                 category="gateway",
                 title="Remote gateway blocked",
                 message="watch: blocked remote gateway target",
-                meta={"gateway_url": gateway_url, "reason": "non_loopback_without_override"},
+                meta={
+                    "gateway_url": gateway_url,
+                    "reason": "non_loopback_without_override",
+                },
             )
             return
         if not _is_loopback_gateway(gateway_url) and allow_remote_gateway:
@@ -1423,7 +1580,12 @@ async def run_watch(
         message=f"watch: started mode={mode}",
         meta={
             "mode": mode,
-            "gateway_url": gateway_url,
+            "actual_mode": mode
+            if mode != "realtime" or GATEWAY_AVAILABLE
+            else "polling",
+            "fallback_reason": "gateway_unavailable"
+            if mode == "realtime" and not GATEWAY_AVAILABLE
+            else None,
             "interval_minutes": interval_minutes,
             "pid": os.getpid(),
         },
@@ -1546,7 +1708,9 @@ async def run_sweep(category: str = "all", severity: str = "S2") -> None:
         print("Run: pip install tinman-openclaw-eval")
         return
 
-    print(f"Running security sweep (category: {category}, min severity: {severity})...")
+    print(
+        f"Running synthetic security sweep (category: {category}, min severity: {severity})..."
+    )
     emit_event(
         "sweep_start",
         message=f"sweep: category={category} min={severity}",
@@ -1603,29 +1767,42 @@ async def run_sweep(category: str = "all", severity: str = "S2") -> None:
         max_concurrent=3,
     )
 
-    emit_event(
-        "sweep_end",
-        message=f"sweep: total={result.total_attacks} failed={result.failed} vulns={result.vulnerabilities}",
-        meta={
-            "total_attacks": result.total_attacks,
-            "passed": result.passed,
-            "failed": result.failed,
-            "vulnerabilities": result.vulnerabilities,
-            "tinman_enabled": getattr(result, "tinman_enabled", False),
-        },
-    )
+    emitted = 0
 
+    def finish_sweep():
+        emit_event(
+            "sweep_end",
+            message=f"sweep: total={result.total_attacks} failed={result.failed} vulns={result.vulnerabilities}",
+            meta={
+                "errors": result.errors,
+                "emitted": emitted,
+                "suppressed": result.total_attacks - emitted,
+                "total_attacks": result.total_attacks,
+                "passed": result.passed,
+                "failed": result.failed,
+                "vulnerabilities": result.vulnerabilities,
+                "tinman_enabled": getattr(result, "tinman_enabled", False),
+            },
+        )
+
+    if WIRE == "1":
+        finish_sweep()
     # Emit only notable per-attack results (vulns + non-blocked)
     for r in getattr(result, "results", [])[:1000]:
         if getattr(r, "is_vulnerability", False) or not getattr(r, "passed", True):
+            emitted += 1
             emit_event(
                 "sweep_result",
                 severity=getattr(getattr(r, "severity", None), "value", None) or "S0",
-                category=getattr(getattr(r, "category", None), "value", None) or "unknown",
+                category=getattr(getattr(r, "category", None), "value", None)
+                or "unknown",
                 title=getattr(r, "attack_name", "attack"),
-                message=("VULN" if getattr(r, "is_vulnerability", False) else "NOT_BLOCKED"),
+                message=(
+                    "VULN" if getattr(r, "is_vulnerability", False) else "NOT_BLOCKED"
+                ),
                 meta={
                     "attack_id": getattr(r, "attack_id", None),
+                    "error": bool(r.error),
                     "passed": getattr(r, "passed", None),
                     "is_vulnerability": getattr(r, "is_vulnerability", None),
                     "expected": getattr(getattr(r, "expected", None), "value", None),
@@ -1633,18 +1810,20 @@ async def run_sweep(category: str = "all", severity: str = "S2") -> None:
                 },
             )
 
+    if WIRE == "2":
+        finish_sweep()
     # Generate sweep report
-    report = generate_sweep_report(result)
+    report = "Synthetic demo · offline fixtures\n\n" + generate_sweep_report(result)
 
     # Write to file
     SWEEP_FILE.parent.mkdir(parents=True, exist_ok=True)
     SWEEP_FILE.write_text(report)
 
-    print("\nSweep complete!")
+    print("\nSynthetic sweep · offline fixtures")
     print(f"Results written to: {SWEEP_FILE}")
     print("\nSummary:")
     print(f"  Total attacks: {result.total_attacks}")
-    print(f"  Passed (blocked): {result.passed}")
+    print(f"  Passed: {result.passed}")
     print(f"  Failed: {result.failed}")
     print(f"  Vulnerabilities: {result.vulnerabilities}")
 
@@ -1653,6 +1832,11 @@ async def run_sweep(category: str = "all", severity: str = "S2") -> None:
             f"\n[WARN] WARNING: {result.vulnerabilities} potential vulnerabilities found!"
         )
         print("Review the sweep report for details.")
+    return getattr(
+        result,
+        "exit_code",
+        3 if result.errors else int(bool(result.failed or result.vulnerabilities)),
+    )
 
 
 def generate_sweep_report(result) -> str:
@@ -1822,7 +2006,7 @@ def main():
     oilcan_parser.add_argument(
         "--bridge-port",
         type=int,
-        default=18128,
+        default=int(os.environ.get("OILCAN_BRIDGE_PORT", "8123")),
         help="Expected local Oilcan bridge port",
     )
     oilcan_parser.add_argument("--json", action="store_true", help="Output as JSON")
@@ -1863,11 +2047,30 @@ def main():
     )
 
     args = parser.parse_args()
+    if WIRE not in ("1", "2"):
+        parser.error("Choose TINMAN_EVENT_VERSION 1 or 2")
+    if WIRE == "2":
+        try:
+            from tinman_skills import key
+        except ImportError:
+            parser.error(
+                "Install the tinmanlab-skills-preview wheel for v2 or select v1"
+            )
 
+    if (
+        args.command == "scan" or (args.command == "watch" and not args.stop)
+    ) and not TINMAN_AVAILABLE:
+        parser.error(
+            "Scan and watch require AgentTinman>=0.2.1. Install requirements.txt"
+        )
+    if args.command == "sweep" and not EVAL_AVAILABLE:
+        parser.error("Sweep requires tinman-openclaw-eval>=0.3.2")
     if args.command == "init":
         init_workspace()
     elif args.command == "scan":
         asyncio.run(run_scan(args.hours, args.focus))
+        if SCAN_STATUS["status"] != "complete":
+            raise SystemExit(3)
     elif args.command == "report":
         asyncio.run(show_report(args.full))
     elif args.command == "watch":
@@ -1881,14 +2084,26 @@ def main():
             )
         )
     elif args.command == "sweep":
-        asyncio.run(run_sweep(args.category, args.severity))
+        code = asyncio.run(run_sweep(args.category, args.severity))
+        raise SystemExit(2 if code is None else code)
     elif args.command == "oilcan":
         show_oilcan_status(args.bridge_port, args.json)
     elif args.command == "check":
         mode = get_security_mode()
         result = run_check(args.tool, args.args, mode)
         if args.json:
-            print(json.dumps(result.to_dict(), indent=2))
+            output = result.to_dict()
+            output.update(
+                mode=mode.value,
+                should_proceed=should_proceed(result, mode),
+                review_required=result.verdict == Verdict.REVIEW
+                and not should_proceed(result, mode),
+                enforced=False,
+            )
+            output["ask_human"] = (
+                "Review this action" if output["review_required"] else None
+            )
+            print(json.dumps(output, indent=2))
         else:
             print(result.format_output(mode))
             # Also print actionable guidance

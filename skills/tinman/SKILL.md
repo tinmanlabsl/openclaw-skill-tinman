@@ -1,9 +1,9 @@
 ---
 name: tinman
 version: 0.6.3
-description: AI security scanner with active prevention - 168 detection patterns, 288 attack probes, safer/risky/yolo modes, agent self-protection via /tinman check, local Oilcan event streaming, and plain-language dashboard setup via /tinman oilcan
+description: AI security scanner with active prevention - 168 detection patterns, versioned synthetic probes, safer/risky/yolo modes, agent self-protection via /tinman check, local Oilcan event streaming, and plain-language dashboard setup via /tinman oilcan
 author: oliveskin
-repository: https://github.com/oliveskin/openclaw-skill-tinman
+repository: https://github.com/tinmanlabsl/openclaw-skill-tinman
 license: Apache-2.0
 
 requires:
@@ -197,7 +197,7 @@ the bridge may auto-select a different port if the preferred one is already in u
 
 ### `/tinman sweep`
 
-Run proactive security sweep with 288 synthetic attack probes.
+Run proactive security sweep with the installed synthetic fixture pack.
 
 ```
 /tinman sweep                              # Full sweep, S2+ severity

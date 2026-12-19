@@ -98,3 +98,5 @@
 ## Next Steps
 
 Run `/tinman sweep --category tool_exfil` for comprehensive tool security audit.
+
+This example uses synthetic data. A local scan indicates only the coverage of the supplied export.
