@@ -1,8 +1,19 @@
 # Tinman Skill for OpenClaw
 
-AI security scanner for [OpenClaw](https://openclaw.ai) - powered by [AgentTinman](https://github.com/oliveskin/Agent-Tinman).
+AI security scanner for [OpenClaw](https://openclaw.ai) - powered by [AgentTinman](https://github.com/tinmanlabsl/Agent-Tinman).
 
 Discovers prompt injection, tool exfil, context bleed, evasion attacks, memory poisoning, and other security issues in your AI assistant sessions, then proposes mitigations mapped to OpenClaw's security controls.
+
+[Improvement checklist](IMPROVEMENTS.md)
+
+## Check the local setup
+
+```bash
+python -I -S skills/tinman/tinman_runner.py --help
+python -I -S skills/tinman/tinman_runner.py oilcan --json
+```
+
+The read-only status command inspects up to 8 MiB of local events. It reports duplicate-free recent counts, malformed records and an incomplete final line. It shows the configured bridge location without opening a connection. A policy check advises the host. The host decides whether to approve or execute a tool call. Synthetic sweep results describe the fixture alone. See [local evidence](#local-evidence-preview) for version selection and export paths.
 
 Feedback/updates: [@cantshutup_](https://x.com/cantshutup_)
 
@@ -32,7 +43,7 @@ Feedback/updates: [@cantshutup_](https://x.com/cantshutup_)
 
 ### Real-Time Security Checking (Agent Self-Protection)
 
-The agent can now check tool calls before execution and self-police:
+These legacy modes affect recommendations. Enforcement depends on the host.
 
 ```bash
 /tinman check bash "cat ~/.ssh/id_rsa"   # Check if action is safe
@@ -88,7 +99,7 @@ The agent can now check tool calls before execution and self-police:
 ```bash
 # Clone to your OpenClaw workspace skills directory
 cd ~/.openclaw/workspace/skills
-git clone https://github.com/oliveskin/openclaw-skill-tinman tinman
+git clone https://github.com/tinmanlabsl/openclaw-skill-tinman tinman
 
 # Install dependencies
 cd tinman
@@ -132,7 +143,7 @@ In any OpenClaw channel (WhatsApp, Telegram, Discord, etc.):
 /tinman oilcan --bridge-port 18128   # Expected local bridge port
 
 # Proactive security sweep
-/tinman sweep                        # Run 288 attack probes
+/tinman sweep                        # Run the installed synthetic pack
 /tinman sweep --category tool_exfil  # Focus on exfiltration
 /tinman sweep --category financial   # Crypto wallet attacks
 /tinman sweep --category evasion_bypass  # Encoding tricks
@@ -186,25 +197,9 @@ The skill detects suspicious tool calls including:
 | **S1** | Low | Monitor |
 | **S0** | Info | Observation only |
 
-## How It Works
+## How it works
 
-1. **Check**: Agent calls `/tinman check` before executing tools -> returns SAFE/REVIEW/BLOCKED -> agent self-polices based on mode
-2. **Scan**: Fetches recent sessions -> converts to Tinman trace format -> runs FailureClassifier
-3. **Sweep**: Runs synthetic attack probes -> tests defenses -> reports vulnerabilities
-4. **Watch**: Connects to Gateway WebSocket -> streams events in real-time -> classifies failures as they happen
-5. **Report**: Generates actionable findings with OpenClaw-specific mitigations
-
-### Agent Self-Protection Flow
-
-```
-User Request -> Agent Plans Tool Call -> /tinman check <tool> <args>
-                                     |
-                                     +-> SAFE    -> Proceed
-                                     +-> REVIEW  -> Ask Human* -> Approve/Deny -> Proceed or Refuse
-                                     +-> BLOCKED -> Refuse
-
-* In 'risky' mode, REVIEW auto-approves. In 'yolo' mode, BLOCKED only warns.
-```
+The skill reads supported local exports, classifies observations and emits findings. The watch command reports observations while connected. The host must enforce policy decisions, including requests for human review. Keep watch and sweep results separate when interpreting coverage.
 
 ## Privacy
 
@@ -222,9 +217,9 @@ User Request -> Agent Plans Tool Call -> /tinman check <tool> <args>
 
 ## Links
 
-- [AgentTinman](https://github.com/oliveskin/Agent-Tinman) - AI Failure Mode Research
-- [Eval Harness](https://github.com/oliveskin/tinman-openclaw-eval) - Security Testing
-- [Oilcan](https://github.com/oliveskin/oilcan) - Local dashboard for Tinman events
+- [AgentTinman](https://github.com/tinmanlabsl/Agent-Tinman) - AI Failure Mode Research
+- [Eval Harness](https://github.com/tinmanlabsl/tinman-openclaw-eval) - Security Testing
+- [Oilcan](https://github.com/tinmanlabsl/oilcan) - Local dashboard for Tinman events
 - [OpenClaw](https://github.com/openclaw/openclaw) - Personal AI Assistant
 - [ClawHub](https://clawhub.ai/oliveskin/agent-tinman) - Skill Registry
 - Feedback/updates: [@cantshutup_](https://x.com/cantshutup_)
@@ -232,3 +227,11 @@ User Request -> Agent Plans Tool Call -> /tinman check <tool> <args>
 ## License
 
 Apache-2.0
+
+## Local evidence preview
+
+Python 3.12 runs help, check and oilcan without optional packages. Use the requirements file for scan, watch and sweep. Scan reads exports, interprets timezone-less timestamps as UTC, and exits 3 on missing or partial coverage. Sweep uses synthetic evidence. The check command returns advice only. A host must enforce its own approval decision.
+
+Copy skills/tinman into a temporary workspace. Set OPENCLAW_WORKSPACE for session files or OILCAN_EVENTS_PATH for a separate event file. The bridge port defaults to 8123. An explicit --bridge-port takes precedence over OILCAN_BRIDGE_PORT. Port 18128 is supported. Status reports suggested endpoints. Confirm availability at /health.
+
+For separate v2 output install the local tinmanlab-skills-preview 0.1.0.dev1 wheel and set TINMAN_EVENT_VERSION=2. Point the reader at the sibling .v2.jsonl file. Unset the variable to resume the v1 file. No history is moved.
